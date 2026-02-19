@@ -95,12 +95,16 @@ def extract_lead_data(
             f"el limite de ${settings.MAX_COST_PER_RUN_USD}"
         )
 
-    # Combinar con contexto de Fase 1 (los datos de Maps tienen prioridad
-    # sobre lo que la IA pudo haber extraido del texto del sitio web)
+    # Combinar con contexto de Fase 1: los datos de Maps rellenan los campos
+    # que la IA no pudo extraer del sitio web (sitio_web, url_maps, calificacion,
+    # coordenadas, etc. nunca aparecen en el HTML del negocio).
+    # Regla: si la IA devolvio null o no incluyo el campo, usar el valor de Maps.
     if lead_context:
+        valid_fields = LeadSchema.model_fields
         for campo, valor in lead_context.items():
-            if valor is not None and campo in raw_dict:
-                raw_dict.setdefault(campo, valor)
+            if valor is not None and campo in valid_fields:
+                if raw_dict.get(campo) is None:
+                    raw_dict[campo] = valor
 
     # Validar con Pydantic — campos invalidos quedan como None
     try:

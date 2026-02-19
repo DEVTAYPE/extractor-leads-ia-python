@@ -9,6 +9,7 @@ Uso:
 
 import json
 import hashlib
+import math
 import time
 import logging
 from datetime import datetime
@@ -27,7 +28,7 @@ ACTOR_ID   = "compass~crawler-google-places"
 
 # Campos del actor que nos importan → nombre interno
 _FIELD_MAP = {
-    "title":         "nombre",
+    "title":         "nombre_comercial",
     "address":       "direccion",
     "city":          "ciudad",
     "postalCode":    "codigo_postal",
@@ -57,7 +58,7 @@ def _parse_item(raw: dict) -> dict:
         lead[internal_key] = raw.get(apify_key)
 
     # Campo calculado: hash para deduplicacion
-    nombre    = lead.get("nombre") or ""
+    nombre    = lead.get("nombre_comercial") or ""
     direccion = lead.get("direccion") or ""
     lead["_hash"] = _build_lead_hash(nombre, direccion)
 
@@ -94,17 +95,68 @@ def _save_raw(leads: list[dict], keyword: str, location: str) -> Path:
 
 # ── Cliente Apify ─────────────────────────────────────────────────────────────
 
-def _start_actor_run(keyword: str, location: str, max_results: int) -> str:
-    """Inicia el actor de Apify y retorna el runId."""
-    url = f"{APIFY_BASE}/acts/{ACTOR_ID}/runs"
-    params = {"token": settings.APIFY_API_TOKEN}
-    payload = {
-        "searchStringsArray": [keyword],
-        "locationQuery": location,
-        "maxCrawledPlacesPerSearch": max_results,
-        "language": "es",
-        "includeWebResults": False,
+def _circle_to_polygon(lat: float, lng: float, radius_km: float, num_points: int = 32) -> dict:
+    """
+    Convierte un circulo (centro + radio) en un GeoJSON Polygon.
+
+    El actor compass/crawler-google-places acepta customGeolocation en formato
+    GeoJSON (Polygon/MultiPolygon), no un circulo nativo. Esta funcion aproxima
+    el circulo como un poligono regular de N lados.
+
+    Args:
+        lat:        Latitud del centro.
+        lng:        Longitud del centro.
+        radius_km:  Radio en kilometros.
+        num_points: Numero de vertices del poligono (mas = mas preciso, default 32).
+
+    Returns:
+        Dict en formato GeoJSON Polygon listo para customGeolocation.
+    """
+    coords = []
+    for i in range(num_points):
+        angle_rad = math.radians(360.0 * i / num_points)
+        # 1 grado de latitud ≈ 111.32 km (constante)
+        # 1 grado de longitud ≈ 111.32 * cos(lat) km
+        delta_lat = (radius_km / 111.32) * math.cos(angle_rad)
+        delta_lng = (radius_km / (111.32 * math.cos(math.radians(lat)))) * math.sin(angle_rad)
+        coords.append([round(lng + delta_lng, 6), round(lat + delta_lat, 6)])
+    coords.append(coords[0])  # cerrar el poligono
+
+    return {
+        "type": "Polygon",
+        "coordinates": [coords],
     }
+
+
+def _start_actor_run(
+    keyword: str,
+    location: str,
+    max_results: int,
+    lat: float | None = None,
+    lng: float | None = None,
+    radius_km: float | None = None,
+) -> str:
+    """Inicia el actor de Apify y retorna el runId.
+
+    Si lat/lng/radius_km estan presentes usa customGeolocation (modo coordenadas).
+    Si no, usa locationQuery (modo texto/ciudad).
+    """
+    url    = f"{APIFY_BASE}/acts/{ACTOR_ID}/runs"
+    params = {"token": settings.APIFY_API_TOKEN}
+
+    payload: dict = {
+        "searchStringsArray":        [keyword],
+        "maxCrawledPlacesPerSearch": max_results,
+        "language":                  "es",
+        "includeWebResults":         False,
+    }
+
+    if lat is not None and lng is not None:
+        payload["customGeolocation"] = _circle_to_polygon(lat, lng, radius_km or 1.0)
+        logger.info(f"Modo coordenadas: ({lat}, {lng}) radio={radius_km}km (poligono de 32 puntos)")
+    else:
+        payload["locationQuery"] = location
+        logger.info(f"Modo texto: '{location}'")
 
     response = httpx.post(url, params=params, json=payload, timeout=30)
     response.raise_for_status()
@@ -159,26 +211,41 @@ def _fetch_dataset(dataset_id: str) -> list[dict]:
 
 def extract_maps_leads(
     keyword: str,
-    location: str,
+    location: str = "",
     max_results: int = 20,
     save_raw: bool = True,
+    lat: float | None = None,
+    lng: float | None = None,
+    radius_km: float | None = None,
 ) -> list[dict]:
     """
     Extrae listados de Google Maps usando Apify y retorna leads normalizados.
 
+    Modos de ubicacion (usar uno de los dos):
+      - Modo texto:       pasar location="Madrid"  (original)
+      - Modo coordenadas: pasar lat=-12.09, lng=-77.04, radius_km=1.5
+
     Args:
         keyword:     Termino de busqueda, ej: "Dentistas"
-        location:    Ubicacion, ej: "Madrid"
+        location:    Ubicacion en texto, ej: "Madrid" (ignorado si hay lat/lng)
         max_results: Maximo de resultados a extraer
         save_raw:    Si True, guarda el JSON crudo en /output/raw/
+        lat:         Latitud del centro (modo coordenadas)
+        lng:         Longitud del centro (modo coordenadas)
+        radius_km:   Radio de busqueda en km (modo coordenadas, default 1.0)
 
     Returns:
         Lista de dicts con los campos estandar del negocio (sin duplicados)
     """
-    logger.info(f"Iniciando extraccion: '{keyword}' en '{location}' (max={max_results})")
+    if lat is not None and lng is not None:
+        location_display = f"coords({lat},{lng}) r={radius_km or 1.0}km"
+    else:
+        location_display = location
+
+    logger.info(f"Iniciando extraccion: '{keyword}' en '{location_display}' (max={max_results})")
 
     # 1. Iniciar run en Apify
-    run_id = _start_actor_run(keyword, location, max_results)
+    run_id = _start_actor_run(keyword, location, max_results, lat=lat, lng=lng, radius_km=radius_km)
 
     # 2. Esperar que termine
     dataset_id = _wait_for_run(run_id)
@@ -197,7 +264,7 @@ def extract_maps_leads(
 
     # 6. Guardar raw JSON
     if save_raw and leads:
-        path = _save_raw(leads, keyword, location)
+        path = _save_raw(leads, keyword, location_display)
         logger.info(f"Raw guardado en: {path}")
         print(f"  Raw guardado en: {path}")
 
