@@ -38,3 +38,5 @@ Thumbs.db
 # Temporales de Claude Code
 tmpclaude-*
 nul
+/service-account.json
+**/service-account.json
